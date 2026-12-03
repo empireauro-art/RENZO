@@ -27,6 +27,24 @@ public final class SelectionExportTest {
         check(SelectionExport.build(gaid, "malformed") == null,
                 "Malformed AppsFlyer record must not produce an export");
 
+        String singular = "singular-device-001|singular-install-002|singular-gaid-003";
+        check("singular-device-001".equals(SelectionExport.singularSdid(singular)),
+                "Singular SDID should be parsed from the first field");
+        check("singular-install-002".equals(SelectionExport.singularInstallId(singular)),
+                "Singular Install ID should be parsed independently");
+        check("singular-gaid-003".equals(SelectionExport.singularGaid(singular)),
+                "Singular AIFA/GAID fallback should be parsed when present");
+        check((gaid + "|singular-device-001").equals(
+                        SelectionExport.buildSingular(gaid, singular)),
+                "Singular Full Export must be GAID|SDID");
+        check(("singular-gaid-003|singular-device-001").equals(
+                        SelectionExport.buildSingular(null, singular)),
+                "Singular AIFA should be the fallback when the Play services GAID is unavailable");
+        check(SelectionExport.buildSingular(gaid, "|singular-install-002|") == null,
+                "Singular Full Export must not substitute Install ID for missing SDID");
+        check("adjust-adid-01".equals(SelectionExport.adjustId("adjust-adid-01")),
+                "Adjust advertising ID should be parsed");
+
         System.out.println("SelectionExportTest: OK");
     }
 

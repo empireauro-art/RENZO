@@ -1,63 +1,73 @@
 # RENZO ID Scanner
 
-A minimal native Android app (Java) for displaying launcher apps, classifying each as GAME / APP / UNKNOWN, detecting known attribution SDK code in installed APKs, performing an explicit local Root scan of attribution preference files for the launcher apps shown in the grid, and reading the device advertising ID (GAID) through the official Google Play services API.
+Native Android ID scanner built with Java. The app uses a black-and-white glass-style interface, a four-column launcher grid, on-device identifier reads, optional root-assisted extraction, and explicit clipboard actions.
 
-## What the scanner does
+## Main behavior
 
-- Four-column grid of launcher application icons; application names are not visibly shown.
-- Reads and displays this Android device/profile's GAID through `AdvertisingIdClient` on a background thread. Tap the GAID value to copy it or use **REFRESH GAID** to read it again.
-- A GAME / APP / UNKNOWN label appears below each icon.
-- Detects known AppsFlyer, Adjust, and Singular class signatures by inspecting the public DEX files inside each launcher's installed APK and split APKs. Multiple provider labels can appear under one app.
-- Provider labels detected from APK code or Root preference-file scan are shown under the app icon. A label with an extracted local value is shown in white; tap that label to copy the exact stored value.
-- Tap **SCAN WITH ROOT** to explicitly request a Superuser decision and scan the visible launcher apps' `shared_prefs` folders. Root is not requested on app launch.
-- AppsFlyer: reads `AF_INSTALLATION` and `androidIdCached` from `appsflyer-data.xml`, looks up the app-scoped SSAID in Android's `settings_ssaid.xml`, and reads or creates a device-model User-Agent string in the same four-field record format used by the reference scanner.
-- Singular: reads the `singular-id` value from `pref-singular-id.xml` when present.
-- Adjust: detects `adjust_preferences.xml` and displays the Adjust label, but the supplied reference APK does not contain a confirmed Adjust-ID extraction rule. RENZO does not invent an Adjust ID.
-- Extracted values are stored locally in app-private SharedPreferences. A white provider label has a value to copy; a blue label means the provider was detected but no value was extracted.
-- No ads, analytics, or external UI dependencies beyond the official Google Play services identifier client. RENZO reads the GAID locally and does not send the value to a RENZO server.
+- RENZO opens the main screen whether or not the device is rooted. **GAID** retrieval and APK-based SDK detection do not require root.
+- **CHECK ROOT** is optional. It runs `su -c "id -u"`; only a confirmed UID `0` starts the private-data extraction. If root is unavailable or permission is denied, the main screen remains open and the button stays available for another attempt.
+- The main screen contains a repeated diagonal RENZO watermark, bright white branding, three copy cards (**GAID**, dynamic provider ID, **FULL EXPORT**), **UPDATE APPS**, a four-column grid of app icons and names, and the `@RenzoAura` signature.
+- **UPDATE APPS** refreshes the launcher app list first. The button becomes available as soon as that list is refreshed; APK SDK signature detection continues separately in the background. Root preference extraction only runs after the user taps **CHECK ROOT** and approves access.
+- Tapping an app selects its provider data. When the APK or root preference scan detects AppsFlyer, Singular, or Adjust, the provider name appears below the app name. If more than one provider is found, the tile shows **MULTI SDK**.
+- Tapping the GAID card copies this device/profile's GAID. Tapping the provider card copies the selected app's primary extracted provider ID. Tapping **FULL EXPORT** copies the supported provider-specific export.
+- Singular selection reveals two separate copy targets: **Install ID** and **SDID**. Each value copies independently.
 
-## Important detection and Android limitations
+## Provider extraction
 
-The GAID shown at the top is the device/profile advertising identifier returned to RENZO by Google Play services; it is not a separate GAID belonging to each listed game. A device without Google Play services, or one where the advertising ID is unavailable/zeroed, may not return a usable value. The GAID API is called off the main thread.
+### AppsFlyer
 
-The SDK signature scan looks for known class descriptors in installed APK DEX bytecode and does not need Root. The separate **SCAN WITH ROOT** action uses `su` to read only the known preference-file paths described above for apps visible in the launcher grid. The scan is local and explicit; it does not read app databases or runtime memory and does not transmit results over the network.
+RENZO checks `appsflyer-data.xml`, preferring `AF_INSTALLATION` and falling back to `uid` or `appsflyer_id`. It also reads `androidIdCached`, the app-scoped SSAID when available, and a User-Agent value or device-derived fallback. The established AppsFlyer full-export order is:
 
-A detected label means a matching SDK class is bundled in the APK; it does not prove that the SDK is initialized, active, or responsible for a particular network request. Detection can miss SDKs if code is heavily obfuscated, dynamically delivered, repackaged, or stripped by the build. It may also find an SDK that was included but is not used. Apps without a launcher icon are not included in the grid.
+`GAID|AppsFlyer ID|AID|UA`
 
-A blue provider label is not an extracted identifier. AppsFlyer and Singular values are copied only when their named preference keys exist. The reference APK only checks for an Adjust preferences file; it does not establish which value is Adjust's ad ID, so an Adjust label can remain blue. Results are limited to the launcher apps shown in the grid. System apps or installed packages without launcher activities are not scanned.
+The export is only available when all four fields are present.
 
-## Export contract for an authorized source app
+### Singular
 
-Send an explicit `ACTION_SEND` intent with the original record in `Intent.EXTRA_TEXT`, the provider in the extra `com.renzo.idscanner.extra.PROVIDER`, and launch RENZO with `startActivityForResult` so Android provides the calling package to the receiver. Supported provider values are `appsflyer`, `adjust`, and `singular`.
+RENZO checks every `*.xml` file in both `/data/data/<package>/shared_prefs/` and `/data/user/0/<package>/shared_prefs/`, using the requested SDID (`sdid`, `singular-id`, `singular_device_id`), Install ID (`install_id`, `singular_install_id`, `siid`), and optional AIFA/GAID (`aifa`, `gaid`) keys. When SDID or Install ID is still missing, it also performs a bounded text/binary grep in the app's `files/` and `databases/` directories under both data roots. The fallback currently checks files smaller than 16 MiB to avoid unbounded scans of large game data. It stores the result internally as:
 
-```java
-Intent i = new Intent(Intent.ACTION_SEND)
-    .setType("text/plain")
-    .putExtra(Intent.EXTRA_TEXT, exactDiagnosticRecord)
-    .putExtra("com.renzo.idscanner.extra.PROVIDER", "appsflyer")
-    .setPackage("com.renzo.idscanner");
-startActivityForResult(i, 1001);
-```
+`SDID|Install ID|AIFA (optional)`
 
-The receiver rejects exports when Android does not provide a verified calling package. It does not trust a package name typed into the payload or an unverified referrer value.
+The separate copy targets show each field. Singular **FULL EXPORT** is:
+
+`GAID|SDID`
+
+Important: [Singular's Android SDK documentation](https://support.singular.net/hc/en-us/articles/360037581952-Android-SDK-Basic-Integration) describes SDID as a Singular-generated device-level identifier exposed through the SDK's `SDIDAccessorHandler` callback after SDK initialization. [Singular's device-ID reference](https://support.singular.net/hc/en-us/articles/4411780525979-Types-of-Device-IDs) also notes that account enablement is required for SDID on iOS/Android. The documentation does not guarantee a universal shared-preferences filename/key or a universal separate "Install ID" preference key. Therefore, RENZO's root-based preference scan is best-effort: an SDK signature can be detected while SDID or Install ID remains **NOT FOUND**. Availability can depend on the target app's SDK version, account configuration, initialization, and storage choices.
+
+### Adjust
+
+RENZO checks both `adjust_preferences.xml` and `AdjustIoPreferences.xml` in both shared-preferences roots. It first reads `gps_adid` or `adid`, then falls back to a 32-character hexadecimal value in either file. The unkeyed hexadecimal fallback is heuristic and can match an unrelated hash; the UI reports only the first candidate found. When an Adjust ID is present, its Full Export order is `GAID|Adjust ID`.
+
+## Detection limits
+
+- SDK signature detection reads public DEX files inside launcher app APKs and split APKs. It detects bundled SDK code; it does not prove that the SDK is initialized or currently active.
+- Root extraction scans only launcher apps displayed in the grid. Singular checks every shared-preferences XML plus bounded files/database fallback paths; Adjust checks the two named preference files. Apps without launcher activities are not included.
+- Root is required to read another app's private data. Root permission must be granted by the device's root manager; without it, APK SDK detection and GAID remain available.
+- Not every app stores attribution identifiers in XML preferences. Values held in encrypted storage, databases, native storage, or runtime memory may not be found by this scanner.
+- The device GAID is returned by Google Play services. It may be unavailable when Play services are missing or the user/device has disabled or reset advertising-ID access.
+- All scanning and clipboard operations are local to the device. RENZO does not transmit the identifiers to a RENZO server.
+
+## Export receiver
+
+The optional `ReceiveActivity` accepts an explicit `ACTION_SEND` text export from an authorized source app. The provider must be one of `appsflyer`, `adjust`, or `singular`, and Android must provide a verified calling package. The receiver does not trust a package name inside the payload.
 
 ## Build
 
-Requirements: JDK 17, Android SDK Platform 34, Android Build Tools 34.0.0, Gradle 8.7, and access to Google Maven to resolve `play-services-ads-identifier:18.3.0`.
+Requirements: JDK 17, Android SDK Platform 34, Android Build Tools 34.0.0, Gradle 8.7, and access to Google Maven for `play-services-ads-identifier:18.3.0`. The source package currently has no `gradle-wrapper.jar`; the launch scripts use the official wrapper if present, reuse an installed Gradle 8.7, or download the official Gradle 8.7 distribution when needed. Android SDK Platform 34 is still required. The included GitHub Actions workflow also builds the APKs.
 
 ```bash
 gradle --no-daemon :app:assembleDebug :app:assembleRelease :sample:assembleDebug
 ```
 
-Outputs:
+The GitHub Actions workflow runs the pure-Java validation tests and builds the scanner debug/release APKs plus the sample exporter debug APK. Outputs:
 
 - `app/build/outputs/apk/debug/app-debug.apk`
 - `app/build/outputs/apk/release/app-release.apk`
 - `sample/build/outputs/apk/debug/sample-debug.apk`
 
-Release uses the personal key configured in `keystore.properties` when supplied. Otherwise it is a debug-signed test build, not a production release.
+Release uses `keystore.properties` when configured. Without a personal keystore, the release APK is debug-signed for testing, not production distribution.
 
-## Test the non-Android validation logic
+## Local pure-Java tests
 
 ```bash
 mkdir -p /tmp/renzo-tests
@@ -67,35 +77,16 @@ javac -d /tmp/renzo-tests \
   app/src/main/java/com/renzo/idscanner/ProviderSignatureDetector.java \
   app/src/main/java/com/renzo/idscanner/SdkScanner.java \
   app/src/main/java/com/renzo/idscanner/RootAttributionScanner.java \
+  app/src/main/java/com/renzo/idscanner/SelectionExport.java \
   tools/test/RecordFormatTest.java \
   tools/test/ProviderSignatureDetectorTest.java \
   tools/test/SdkScannerTest.java \
-  tools/test/RootAttributionScannerTest.java
-java -cp /tmp/renzo-tests com.renzo.idscanner.RecordFormatTest
-java -cp /tmp/renzo-tests com.renzo.idscanner.ProviderSignatureDetectorTest
-java -cp /tmp/renzo-tests com.renzo.idscanner.SdkScannerTest
-java -cp /tmp/renzo-tests com.renzo.idscanner.RootAttributionScannerTest
+  tools/test/RootAttributionScannerTest.java \
+  tools/test/SelectionExportTest.java
+
+for test in RecordFormatTest ProviderSignatureDetectorTest SdkScannerTest RootAttributionScannerTest SelectionExportTest; do
+  java -cp /tmp/renzo-tests com.renzo.idscanner.$test
+done
 ```
 
-## End-to-end test
-
-1. Install the scanner and sample exporter APKs.
-2. Open RENZO ID Scanner. Apps whose installed APK code contains a recognized AppsFlyer, Adjust, or Singular class signature should show the corresponding blue provider label under the icon.
-3. Apps with more than one recognized SDK should show all matching labels.
-4. Open **RENZO Sample Exporter** and export each clearly labeled test fixture. The sample exporter's icon should then show exported-record labels in white.
-5. Tap a white provider label and verify the exact corresponding fixture text appears on the clipboard.
-6. Check that GAME / APP classification appears under launcher icons.
-7. Check that DEVICE GAID appears at the top on a device with Google Play services; tap it to copy. Use **REFRESH GAID** to retry.
-8. Tap **SCAN WITH ROOT** and respond to the Superuser prompt if the device has a root manager. Verify the status and any white copyable AppsFlyer / Singular labels.
-
-The Android app must still be compiled and tested on an emulator or physical Android device before calling the APK complete.
-
-## Selecting and copying identifiers
-
-Tap an app icon to select it; selection does not copy anything automatically. The three compact cards at the top update for the selected app:
-
-1. **GAID** — this device/profile's Google Advertising ID. Tap to copy it.
-2. **AppsFlyer ID** — the selected app's stored AppsFlyer installation identifier. Tap to copy it.
-3. **Full export** — tap to copy the four fields in this exact order: `GAID|ID|AID|UA`.
-
-The full export is only enabled when all four values are available. GAID is device/profile-level, while the AppsFlyer ID and app Android ID are taken from the selected app's stored record. The UI uses Android's built-in views and drawables; no additional UI library is added.
+An Android build and physical-device test are still required to verify root-manager behavior, GAID availability, UI scaling, and the actual preference layouts used by each target app.

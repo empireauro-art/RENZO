@@ -11,7 +11,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-/** Local root-assisted scan of known attribution preference files for visible launcher apps. */
+/** Local root-assisted scan of attribution preferences and bounded app-private fallback files. */
 final class RootAttributionScanner {
     private static final Pattern PACKAGE_NAME = Pattern.compile("[A-Za-z0-9_.]+");
     private static final String ROOT_MARKER = "RENZO_ROOT_OK";
@@ -36,6 +36,26 @@ final class RootAttributionScanner {
 
     private RootAttributionScanner() {}
 
+    /** Performs a real UID 0 check rather than relying on the presence of a su binary. */
+    static boolean checkRoot() {
+        Process process = null;
+        try {
+            process = new ProcessBuilder("su", "-c", "id -u").redirectErrorStream(true).start();
+            StringBuilder result = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) result.append(line.trim());
+            }
+            int exitCode = process.waitFor();
+            return exitCode == 0 && "0".contentEquals(result);
+        } catch (IOException | InterruptedException | SecurityException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (process != null) process.destroy();
+            return false;
+        }
+    }
+
     static Report scan(List<String> packageNames) throws IOException, InterruptedException {
         Process process = new ProcessBuilder("su", "-c", buildCommand(packageNames))
                 .redirectErrorStream(true).start();
@@ -59,40 +79,67 @@ final class RootAttributionScanner {
             }
         }
 
-        StringBuilder sh = new StringBuilder(4096);
+        StringBuilder sh = new StringBuilder(13000);
         sh.append("if [ \"$(id -u)\" != \"0\" ]; then echo RENZO_ROOT_DENIED; exit 77; fi\n");
         sh.append("echo ").append(ROOT_MARKER).append('\n');
         sh.append("scanned=0\n");
         sh.append("PACKAGES='").append(safePackages).append("'\n");
-        sh.append("clean_value() { printf '%s' \"$1\" | tr '\\t\\r\\n' '   '; }\n");
+        sh.append("clean_value() { printf '%s' \"$1\" | tr '\\t\\r\\n|' '    '; }\n");
+        sh.append("xml_value() { f=\"$1\"; k=\"$2\"; [ -f \"$f\" ] || return; sed -n \"s/.*name=\\\"$k\\\">\\\\([^<]*\\\\)<.*/\\\\1/p\" \"$f\" 2>/dev/null | head -n 1; }\n");
+        sh.append("first_value() { f=\"$1\"; shift; v=''; for k in \"$@\"; do v=$(xml_value \"$f\" \"$k\"); [ -n \"$v\" ] && break; done; printf '%s' \"$v\"; }\n");
+        sh.append("grep_key_value() { d=\"$1\"; keys=\"$2\"; [ -d \"$d\" ] || return; pat=\"($keys)[^[:alnum:]]{0,16}[A-Za-z0-9._:-]{8,128}\"; find \"$d\" -type f -size -16M -exec grep -haoE \"$pat\" {} + 2>/dev/null | head -n 1 | sed -E \"s/^($keys)[^[:alnum:]]*//\"; }\n");
         sh.append("for pkg in $PACKAGES; do\n");
-        sh.append("  prefs=\"/data/data/$pkg/shared_prefs\"\n");
-        sh.append("  if [ ! -d \"$prefs\" ]; then prefs=\"/data/user/0/$pkg/shared_prefs\"; fi\n");
-        sh.append("  if [ -d \"$prefs\" ]; then\n    scanned=$((scanned+1))\n");
+        sh.append("  data='/data/data/'\"$pkg\"; user_data='/data/user/0/'\"$pkg\"\n");
+        sh.append("  if [ -d \"$data/shared_prefs\" ] || [ -d \"$user_data/shared_prefs\" ]; then scanned=$((scanned+1)); fi\n");
 
-        sh.append("    af=\"$prefs/appsflyer-data.xml\"\n");
-        sh.append("    if [ -f \"$af\" ]; then\n");
-        sh.append("      printf 'RENZO_PROVIDER\\t%s\\tappsflyer\\n' \"$pkg\"\n");
-        sh.append("      af_id=$(sed -n 's/.*name=\"AF_INSTALLATION\">\\([^<]*\\).*/\\1/p' \"$af\" 2>/dev/null | head -n 1)\n");
-        sh.append("      af_cached=$(sed -n 's/.*name=\"androidIdCached\">\\([^<]*\\).*/\\1/p' \"$af\" 2>/dev/null | head -n 1)\n");
-        sh.append("      app_android_id=$(grep \"package=\\\"$pkg\\\"\" /data/system/users/0/settings_ssaid.xml 2>/dev/null | sed -n 's/.*value=\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n");
-        sh.append("      if [ -z \"$app_android_id\" ]; then app_android_id=$(settings get secure android_id 2>/dev/null | tr -d '\\r\\n'); fi\n");
-        sh.append("      ua=$(grep -hoE 'Mozilla/5\\.0[^<\"]*' \"$prefs\"/*.xml 2>/dev/null | head -n 1)\n");
-        sh.append("      if [ -z \"$ua\" ]; then android_ver=$(getprop ro.build.version.release); model=$(getprop ro.product.model); ua=\"Mozilla/5.0 (Linux; Android $android_ver; $model) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36\"; fi\n");
-        sh.append("      if [ -n \"$af_id\" ]; then record=\"$(clean_value \"$af_id\")|$(clean_value \"$af_cached\")|$(clean_value \"$app_android_id\")|$(clean_value \"$ua\")\"; printf 'RENZO_DATA\\t%s\\tappsflyer\\t%s\\n' \"$pkg\" \"$record\"; fi\n");
-        sh.append("    fi\n");
+        // AppsFlyer: preserve the established four-field export format.
+        sh.append("  af_done=0\n");
+        sh.append("  for prefdir in \"$data/shared_prefs\" \"$user_data/shared_prefs\"; do\n");
+        sh.append("    af=\"$prefdir/appsflyer-data.xml\"; [ \"$af_done\" = 0 ] || continue; [ -f \"$af\" ] || continue; af_done=1\n");
+        sh.append("    printf 'RENZO_PROVIDER\\t%s\\tappsflyer\\n' \"$pkg\"\n");
+        sh.append("    af_id=$(first_value \"$af\" AF_INSTALLATION uid appsflyer_id)\n");
+        sh.append("    af_cached=$(first_value \"$af\" androidIdCached android_id_cached)\n");
+        sh.append("    app_android_id=$(grep \"package=\\\"$pkg\\\"\" /data/system/users/0/settings_ssaid.xml 2>/dev/null | sed -n 's/.*value=\\\"\\\\([^\\\"]*\\\\)\\\".*/\\\\1/p' | head -n 1)\n");
+        sh.append("    if [ -z \"$app_android_id\" ]; then app_android_id=$(settings get secure android_id 2>/dev/null | tr -d '\\r\\n'); fi\n");
+        sh.append("    ua=$(grep -hoE 'Mozilla/5\\\\.0[^<\\\"]*' \"$prefdir\"/*.xml 2>/dev/null | head -n 1)\n");
+        sh.append("    if [ -z \"$ua\" ]; then android_ver=$(getprop ro.build.version.release); model=$(getprop ro.product.model); ua=\"Mozilla/5.0 (Linux; Android $android_ver; $model) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36\"; fi\n");
+        sh.append("    if [ -n \"$af_id\" ]; then record=\"$(clean_value \"$af_id\")|$(clean_value \"$af_cached\")|$(clean_value \"$app_android_id\")|$(clean_value \"$ua\")\"; printf 'RENZO_DATA\\t%s\\tappsflyer\\t%s\\n' \"$pkg\" \"$record\"; fi\n");
+        sh.append("  done\n");
 
-        sh.append("    singular=\"$prefs/pref-singular-id.xml\"\n");
-        sh.append("    if [ -f \"$singular\" ]; then\n");
-        sh.append("      printf 'RENZO_PROVIDER\\t%s\\tsingular\\n' \"$pkg\"\n");
-        sh.append("      singular_id=$(sed -n 's/.*name=\"singular-id\">\\([^<]*\\).*/\\1/p' \"$singular\" 2>/dev/null | head -n 1)\n");
-        sh.append("      if [ -n \"$singular_id\" ]; then printf 'RENZO_DATA\\t%s\\tsingular\\t%s\\n' \"$pkg\" \"$(clean_value \"$singular_id\")\"; fi\n");
-        sh.append("    fi\n");
+        // Singular: inspect every XML preference file, not just files named after the SDK.
+        sh.append("  singular_found=0; singular_sdid=''; singular_install=''; singular_gaid=''\n");
+        sh.append("  for prefdir in \"$data/shared_prefs\" \"$user_data/shared_prefs\"; do\n");
+        sh.append("    [ -d \"$prefdir\" ] || continue\n");
+        sh.append("    for sf in \"$prefdir\"/*.xml; do\n");
+        sh.append("      [ -f \"$sf\" ] || continue\n");
+        sh.append("      case \"$sf\" in *singular*|*Singular*) singular_found=1 ;; esac\n");
+        sh.append("      [ -n \"$singular_sdid\" ] || singular_sdid=$(first_value \"$sf\" sdid singular-id singular_device_id)\n");
+        sh.append("      [ -n \"$singular_install\" ] || singular_install=$(first_value \"$sf\" install_id singular_install_id siid)\n");
+        sh.append("      [ -n \"$singular_gaid\" ] || singular_gaid=$(first_value \"$sf\" aifa gaid)\n");
+        sh.append("      [ -n \"$singular_sdid\" ] || [ -n \"$singular_install\" ] || [ -n \"$singular_gaid\" ] && singular_found=1\n");
+        sh.append("    done\n");
+        sh.append("  done\n");
+        // Some SDK wrappers persist text records outside shared_prefs. Restrict grep to
+        // files smaller than 16 MiB to avoid an unbounded recursive scan of game assets.
+        sh.append("  for datadir in \"$data/files\" \"$data/databases\" \"$user_data/files\" \"$user_data/databases\"; do\n");
+        sh.append("    if [ -z \"$singular_sdid\" ]; then singular_sdid=$(grep_key_value \"$datadir\" 'sdid|singular-id|singular_device_id'); fi\n");
+        sh.append("    if [ -z \"$singular_install\" ]; then singular_install=$(grep_key_value \"$datadir\" 'install_id|singular_install_id|siid'); fi\n");
+        sh.append("  done\n");
+        sh.append("  if [ -n \"$singular_sdid\" ] || [ -n \"$singular_install\" ] || [ -n \"$singular_gaid\" ]; then singular_found=1; fi\n");
+        sh.append("  if [ \"$singular_found\" = 1 ]; then printf 'RENZO_PROVIDER\\t%s\\tsingular\\n' \"$pkg\"; fi\n");
+        sh.append("  if [ -n \"$singular_sdid\" ] || [ -n \"$singular_install\" ] || [ -n \"$singular_gaid\" ]; then record=\"$(clean_value \"$singular_sdid\")|$(clean_value \"$singular_install\")|$(clean_value \"$singular_gaid\")\"; printf 'RENZO_DATA\\t%s\\tsingular\\t%s\\n' \"$pkg\" \"$record\"; fi\n");
 
-        // The supplied reference APK only checks Adjust's preference-file presence.
-        sh.append("    adjust=\"$prefs/adjust_preferences.xml\"\n");
-        sh.append("    if [ -f \"$adjust\" ]; then printf 'RENZO_PROVIDER\\t%s\\tadjust\\n' \"$pkg\"; fi\n");
-        sh.append("  fi\n");
+        // Adjust: check both known preference filenames and then any 32-char hex token.
+        sh.append("  adjust_found=0; adjust_id=''\n");
+        sh.append("  for prefdir in \"$data/shared_prefs\" \"$user_data/shared_prefs\"; do\n");
+        sh.append("    for afile in \"$prefdir/adjust_preferences.xml\" \"$prefdir/AdjustIoPreferences.xml\"; do\n");
+        sh.append("      [ -f \"$afile\" ] || continue; adjust_found=1\n");
+        sh.append("      [ -n \"$adjust_id\" ] || adjust_id=$(first_value \"$afile\" gps_adid adid)\n");
+        sh.append("      if [ -z \"$adjust_id\" ]; then adjust_id=$(grep -hoE '[0-9A-Fa-f]{32}' \"$afile\" 2>/dev/null | head -n 1); fi\n");
+        sh.append("    done\n");
+        sh.append("  done\n");
+        sh.append("  if [ \"$adjust_found\" = 1 ]; then printf 'RENZO_PROVIDER\\t%s\\tadjust\\n' \"$pkg\"; fi\n");
+        sh.append("  if [ -n \"$adjust_id\" ]; then printf 'RENZO_DATA\\t%s\\tadjust\\t%s\\n' \"$pkg\" \"$(clean_value \"$adjust_id\")\"; fi\n");
         sh.append("done\n");
         sh.append("printf 'RENZO_SCANNED\\t%s\\n' \"$scanned\"\n");
         return sh.toString();

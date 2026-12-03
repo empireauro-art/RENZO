@@ -3,3 +3,5 @@ keystore.properties
 build/
 .gradle/
 local.properties
+
+.gradle-dist/
